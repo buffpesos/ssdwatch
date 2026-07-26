@@ -1,0 +1,1410 @@
+#!/usr/bin/python3
+"""
+ssdwatch - watch macOS SSD write volume and blame the process responsible.
+
+Built for Apple Silicon Macs, where smartctl cannot read the internal NVMe.
+Uses two telemetry sources, neither of which needs sudo:
+
+  1. IOBlockStorageDriver "Bytes (Write)" via ioreg  -> whole-disk host writes
+     (cumulative since boot; this tool carries the total across reboots)
+  2. proc_pid_rusage(RUSAGE_INFO_V2).ri_diskio_byteswritten via libproc
+     -> per-process bytes written, same counter Activity Monitor shows
+
+Plus a SQLite churn detector for the insert-and-prune write amplification
+pattern (openai/codex#28224), which file sizes alone will never reveal.
+
+Stdlib only. Runs on the system /usr/bin/python3.
+"""
+
+import argparse
+import ctypes
+import json
+import os
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(HOME, ".ssdwatch")
+CONFIG_PATH = os.path.join(STATE_DIR, "config.json")
+STATE_PATH = os.path.join(STATE_DIR, "state.json")
+SAMPLES_PATH = os.path.join(STATE_DIR, "samples.jsonl")
+ALERTS_PATH = os.path.join(STATE_DIR, "alerts.log")
+PLIST_LABEL = "com.local.ssdwatch"
+PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", PLIST_LABEL + ".plist")
+
+# Decimal units, deliberately. Rates and the endurance projection are compared
+# against manufacturer TBW figures, which are quoted in decimal TB (10^12) - so
+# using 2^30/2^40 here would be a ~10% apples-to-oranges error. File and
+# directory sizes go through human_bytes(), which is binary and labels GiB/TiB.
+GB = 1000.0 ** 3
+TB = 1000.0 ** 4
+
+DEFAULT_CONFIG = {
+    # Endurance model. Apple publishes NO TBW figure for its soldered internal
+    # SSDs, so this is inferred by analogy with 1 TB consumer TLC NVMe drives,
+    # which are warranted anywhere from ~200 TBW (Crucial P3) to ~600 TBW
+    # (Samsung 990 Pro, WD SN850X). 600 is the OPTIMISTIC end of that range.
+    # Set it to 200 if you want the projection to be pessimistic. Note this is
+    # a warranty threshold, not a failure point - drives routinely survive well
+    # past it. It only affects the projection line and one alert.
+    "tbw_budget_tb": 600,
+
+    # Alert thresholds.
+    "alert_disk_gb_per_hour": 25.0,       # sustained whole-disk write rate
+    "alert_proc_gb_per_hour": 8.0,        # any single process
+    "alert_proc_min_gb": 1.0,             # ...and it must have written this much
+    "alert_projected_tb_per_year": 120.0, # trailing-24h rate, annualized
+    "sqlite_churn_rows_per_min": 2000,    # rows inserted per minute
+
+    # Refuse to call anything "sustained" until there is this much history.
+    # Without it a single Xcode build or model download would page you.
+    "alert_min_history_minutes": 15,
+
+    # SQLite databases to watch for insert-and-prune amplification.
+    "sqlite_watch": [
+        "~/.codex/logs_2.sqlite",
+        "~/.codex/state_5.sqlite",
+        "~/.codex/goals_1.sqlite",
+        "~/.codex/memories_1.sqlite",
+    ],
+
+    # Directories scanned by `files` and `churn`. Missing ones are skipped, so
+    # listing a tool you have not installed costs nothing. Run
+    # `ssdwatch paths --discover` to find candidates you are not watching yet.
+    "watch_dirs": [
+        "~/.codex",
+        "~/.claude",
+        "~/.cursor",
+        "~/.ollama",
+        "~/.opencode",
+        "~/.gemini",
+        "~/.aider",
+        "~/.continue",
+        "~/Library/Application Support/Claude",
+        "~/Library/Application Support/Codex",
+        "~/Library/Application Support/Cursor",
+        "~/Library/Application Support/Code",
+    ],
+
+    # Process labelling. First matching regex (against "path|||cmdline") wins.
+    "process_labels": [
+        ["codex", r"(?i)(/codex\b|codex-cli|ChatGPT\.app.*Codex|Codex \()"],
+        ["claude-code", r"(?i)(/claude\b|claude-code|\.claude/)"],
+        ["claude-desktop", r"(?i)/Applications/Claude\.app"],
+        ["chatgpt-app", r"(?i)/Applications/ChatGPT\.app"],
+        ["cursor", r"(?i)/Cursor\.app|/\.cursor/"],
+        ["vscode", r"(?i)Visual Studio Code|/Code Helper|/\.vscode/"],
+        ["ollama", r"(?i)ollama"],
+        ["docker", r"(?i)docker|com\.docker"],
+        ["spotlight", r"(?i)(mds|mdworker|corespotlight|managedcorespotlight)"],
+        ["photos-analysis", r"(?i)(photoanalysisd|mediaanalysisd|photolibraryd)"],
+        ["browser", r"(?i)(firefox|Google Chrome|Safari|Arc\.app|Brave)"],
+    ],
+
+    "notify": True,
+    "cooldown_minutes": 60,
+    "max_samples": 20000,
+}
+
+
+# ---------------------------------------------------------------- utilities
+
+def human_bytes(n):
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024.0 or unit == "TiB":
+            return "%.2f %s" % (n, unit) if unit != "B" else "%d B" % n
+        n /= 1024.0
+
+
+def human_duration(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh %dm" % (seconds // 3600, (seconds % 3600) // 60)
+    return "%dd %dh" % (seconds // 86400, (seconds % 86400) // 3600)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (IOError, OSError, ValueError):
+        return default
+
+
+def save_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update(load_json(CONFIG_PATH, {}))
+    return cfg
+
+
+# ------------------------------------------------------- whole-disk counter
+
+def boot_time():
+    out = subprocess.run(["sysctl", "-n", "kern.boottime"],
+                         capture_output=True, text=True).stdout
+    m = re.search(r"sec\s*=\s*(\d+)", out)
+    return int(m.group(1)) if m else 0
+
+
+def disk_counters():
+    """Host bytes written/read to the internal SSD since boot.
+
+    Walks every IOBlockStorageDriver and picks the one backing a real internal
+    device, skipping disk images and other attached media.
+    """
+    try:
+        raw = subprocess.run(["ioreg", "-a", "-r", "-c", "IOBlockStorageDriver", "-w0"],
+                             capture_output=True).stdout
+        entries = plistlib.loads(raw)
+    except Exception:
+        return None
+
+    best = None
+    for entry in entries:
+        stats = entry.get("Statistics") or {}
+        written = stats.get("Bytes (Write)")
+        read = stats.get("Bytes (Read)")
+        if not written:
+            continue
+        names = [c.get("IORegistryEntryName", "")
+                 for c in entry.get("IORegistryEntryChildren", [])]
+        name = names[0] if names else "unknown"
+        if "Disk Image" in name:
+            continue
+        if best is None or written > best["written"]:
+            best = {"device": name, "written": int(written), "read": int(read or 0)}
+    return best
+
+
+# ------------------------------------------------------ per-process counter
+
+class LibProc(object):
+    """Minimal libproc binding for per-process disk I/O.
+
+    Offsets verified against <sys/resource.h> on macOS 27 / arm64:
+    struct rusage_info_v2 is 160 bytes, ri_diskio_bytesread at 144,
+    ri_diskio_byteswritten at 152.
+    """
+
+    PROC_ALL_PIDS = 1
+    RUSAGE_INFO_V2 = 2
+    RUSAGE_V2_SIZE = 160
+    OFF_DISKIO = 144
+    PATH_MAX = 4096
+
+    def __init__(self):
+        self.libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        self.libc.proc_listpids.restype = ctypes.c_int
+        self.libc.proc_pid_rusage.restype = ctypes.c_int
+        self.libc.proc_pidpath.restype = ctypes.c_int
+        self.libc.proc_name.restype = ctypes.c_int
+
+    def pids(self):
+        need = self.libc.proc_listpids(self.PROC_ALL_PIDS, 0, None, 0)
+        if need <= 0:
+            return []
+        buf = (ctypes.c_int * (need // ctypes.sizeof(ctypes.c_int) + 128))()
+        got = self.libc.proc_listpids(self.PROC_ALL_PIDS, 0, buf, ctypes.sizeof(buf))
+        if got <= 0:
+            return []
+        return [p for p in buf[:got // ctypes.sizeof(ctypes.c_int)] if p > 0]
+
+    def rusage(self, pid):
+        """(bytes_read, bytes_written, start_abstime) or None if not permitted."""
+        buf = (ctypes.c_char * self.RUSAGE_V2_SIZE)()
+        if self.libc.proc_pid_rusage(ctypes.c_int(pid),
+                                     ctypes.c_int(self.RUSAGE_INFO_V2),
+                                     ctypes.byref(buf)) != 0:
+            return None
+        raw = bytes(buf)
+        read, written = struct.unpack_from("<QQ", raw, self.OFF_DISKIO)
+        # ri_proc_start_abstime: uuid(16) + 8 uint64 fields = offset 88
+        (start,) = struct.unpack_from("<Q", raw, 88)
+        return read, written, start
+
+    def path(self, pid):
+        buf = (ctypes.c_char * self.PATH_MAX)()
+        if self.libc.proc_pidpath(ctypes.c_int(pid), buf, self.PATH_MAX) <= 0:
+            return ""
+        return buf.value.decode("utf-8", "replace")
+
+    def name(self, pid):
+        buf = (ctypes.c_char * 256)()
+        if self.libc.proc_name(ctypes.c_int(pid), buf, 256) <= 0:
+            return ""
+        return buf.value.decode("utf-8", "replace")
+
+
+def snapshot_processes(lp):
+    """Map of "pid:starttime" -> {written, name, path} for every readable process.
+
+    Processes owned by root are silently skipped (EPERM); the whole-disk
+    counter still accounts for them, they land in the "unattributed" bucket.
+    """
+    out = {}
+    for pid in lp.pids():
+        ru = lp.rusage(pid)
+        if ru is None:
+            continue
+        _read, written, start = ru
+        if written <= 0:
+            continue
+        key = "%d:%d" % (pid, start)
+        out[key] = {
+            "pid": pid,
+            "written": written,
+            "name": lp.name(pid),
+            "path": lp.path(pid),
+        }
+    return out
+
+
+def cmdlines(pids):
+    """Best-effort `ps` lookup of full command lines for the given pids."""
+    if not pids:
+        return {}
+    try:
+        res = subprocess.run(["ps", "-p", ",".join(str(p) for p in pids),
+                              "-o", "pid=,command="],
+                             capture_output=True, text=True, timeout=10)
+    except Exception:
+        return {}
+    out = {}
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out[int(parts[0])] = parts[1]
+    return out
+
+
+def label_for(cfg, path, name, cmdline):
+    haystack = "%s|||%s|||%s" % (path, name, cmdline)
+    for label, pattern in cfg["process_labels"]:
+        try:
+            if re.search(pattern, haystack):
+                return label
+        except re.error:
+            continue
+    base = os.path.basename(path) or name or "unknown"
+    return base
+
+
+# ------------------------------------------------------- sqlite churn probe
+
+def sqlite_probe(path):
+    """Cheap, index-backed probe: autoincrement seq + page count + file size.
+
+    Runaway logging shows up as seq climbing fast while pages stay flat -
+    rows are being inserted and pruned, so every insert is a real disk write
+    but the file never grows. Size-based monitoring is blind to this.
+    """
+    import sqlite3
+    expanded = os.path.expanduser(path)
+    if not os.path.exists(expanded):
+        return None
+    info = {"path": path, "size": 0, "seq": {}, "pages": 0}
+    try:
+        info["size"] = os.path.getsize(expanded)
+        for suffix in ("-wal", "-shm"):
+            if os.path.exists(expanded + suffix):
+                info["size"] += os.path.getsize(expanded + suffix)
+    except OSError:
+        pass
+    conn = None
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % expanded, uri=True, timeout=2.0)
+        cur = conn.cursor()
+        try:
+            for name, seq in cur.execute("SELECT name, seq FROM sqlite_sequence"):
+                info["seq"][name] = seq
+        except sqlite3.Error:
+            pass
+        try:
+            info["pages"] = cur.execute("PRAGMA page_count").fetchone()[0]
+        except sqlite3.Error:
+            pass
+    except sqlite3.Error as exc:
+        info["error"] = str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return info
+
+
+def discover_sqlite(cfg):
+    """Configured databases plus any found under the watched directories.
+
+    Auto-discovery matters more than the configured list: a tool you install
+    next month is covered without editing any config.
+    """
+    found = []
+    for path in cfg["sqlite_watch"]:
+        if os.path.exists(os.path.expanduser(path)):
+            found.append(path)
+    for watch_dir in cfg["watch_dirs"]:
+        root = os.path.expanduser(watch_dir)
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            for name in filenames:
+                if not name.endswith((".sqlite", ".sqlite3", ".db")):
+                    continue
+                display = os.path.join(dirpath, name).replace(HOME, "~")
+                if display not in found:
+                    found.append(display)
+    return found
+
+
+def discover_dirs(max_age_days=7, limit=30):
+    """Candidate tool directories that have been written to recently.
+
+    Scans ~/.<name> and ~/Library/Application Support/<name>. Used by
+    `paths --discover` so adding a newly installed tool is a copy-paste.
+    """
+    cutoff = time.time() - max_age_days * 86400
+    bases = [(HOME, True),
+             (os.path.join(HOME, "Library", "Application Support"), False)]
+    out = []
+    for base, want_dot in bases:
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in names:
+            if want_dot and not name.startswith("."):
+                continue
+            path = os.path.join(base, name)
+            if not os.path.isdir(path):
+                continue
+            try:
+                if os.lstat(path).st_mtime < cutoff:
+                    continue
+            except OSError:
+                continue
+            out.append(path)
+    return out[:limit]
+
+
+def sqlite_row_count(path, table):
+    import sqlite3
+    expanded = os.path.expanduser(path)
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % expanded, uri=True, timeout=2.0)
+        try:
+            return conn.execute("SELECT count(*) FROM %s" % table).fetchone()[0]
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+# -------------------------------------------------------------- alerting
+
+def notify(cfg, title, message):
+    log_line = "%s  %s: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), title, message)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(ALERTS_PATH, "a") as fh:
+        fh.write(log_line + "\n")
+    if not cfg.get("notify", True):
+        return
+    notifier = shutil.which("terminal-notifier")
+    try:
+        if notifier:
+            subprocess.run([notifier, "-title", title, "-message", message,
+                            "-sound", "Basso", "-group", "ssdwatch"],
+                           capture_output=True, timeout=10)
+        else:
+            script = ('display notification %s with title %s sound name "Basso"'
+                      % (json.dumps(message), json.dumps(title)))
+            subprocess.run(["osascript", "-e", script],
+                           capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+def should_fire(state, key, cooldown_minutes):
+    now = time.time()
+    last = state.setdefault("alert_times", {}).get(key, 0)
+    if now - last < cooldown_minutes * 60:
+        return False
+    state["alert_times"][key] = now
+    return True
+
+
+# ---------------------------------------------------------------- sampling
+
+def append_sample(cfg, record):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(SAMPLES_PATH, "a") as fh:
+        fh.write(json.dumps(record) + "\n")
+    # Cheap rotation so this tool never becomes the thing writing too much.
+    try:
+        if os.path.getsize(SAMPLES_PATH) > 8 * 1024 * 1024:
+            with open(SAMPLES_PATH) as fh:
+                lines = fh.readlines()
+            keep = lines[-cfg["max_samples"]:]
+            with open(SAMPLES_PATH + ".tmp", "w") as fh:
+                fh.writelines(keep)
+            os.replace(SAMPLES_PATH + ".tmp", SAMPLES_PATH)
+    except OSError:
+        pass
+
+
+def read_samples(since=None):
+    out = []
+    try:
+        with open(SAMPLES_PATH) as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if since is None or rec.get("t", 0) >= since:
+                    out.append(rec)
+    except (IOError, OSError):
+        pass
+    return out
+
+
+def trailing_rate(samples, window_seconds):
+    """(bytes_written, elapsed_seconds, gb_per_hour) over the trailing window."""
+    cutoff = time.time() - window_seconds
+    total = 0
+    elapsed = 0.0
+    for rec in samples:
+        if rec.get("t", 0) < cutoff:
+            continue
+        total += rec.get("disk_delta", 0)
+        elapsed += rec.get("elapsed", 0)
+    if elapsed <= 0:
+        return 0, 0.0, 0.0
+    return total, elapsed, (total / GB) / (elapsed / 3600.0)
+
+
+def do_sample(cfg, verbose=False):
+    """One measurement cycle: read counters, diff against state, alert, persist."""
+    now = time.time()
+    state = load_json(STATE_PATH, {})
+    lp = LibProc()
+
+    disk = disk_counters()
+    if disk is None:
+        print("ssdwatch: could not read IOBlockStorageDriver statistics",
+              file=sys.stderr)
+        return 1
+
+    current_boot = boot_time()
+    last_boot = state.get("boot_time")
+    last_disk = state.get("disk_written")
+    last_t = state.get("last_sample_t")
+
+    # Whole-disk delta, tolerant of reboots (counter resets to 0 at boot).
+    if last_disk is None or last_boot != current_boot:
+        disk_delta = disk["written"] if last_boot != current_boot and last_boot else 0
+    else:
+        disk_delta = max(0, disk["written"] - last_disk)
+
+    elapsed = (now - last_t) if last_t else 0.0
+    state["lifetime_written"] = state.get("lifetime_written", 0) + disk_delta
+    state.setdefault("tracking_since", now)
+
+    # Per-process deltas, keyed by pid+start-time so recycled pids never alias.
+    procs = snapshot_processes(lp)
+    prev_procs = state.get("procs", {})
+    deltas = {}
+    for key, info in procs.items():
+        prev = prev_procs.get(key, 0)
+        delta = info["written"] - prev
+        if delta > 0:
+            deltas[key] = delta
+
+    # Enrich the biggest movers with their command line before labelling.
+    top_keys = sorted(deltas, key=lambda k: deltas[k], reverse=True)[:20]
+    cmds = cmdlines([procs[k]["pid"] for k in top_keys])
+
+    by_label = {}
+    for key in top_keys:
+        info = procs[key]
+        label = label_for(cfg, info["path"], info["name"],
+                          cmds.get(info["pid"], ""))
+        by_label[label] = by_label.get(label, 0) + deltas[key]
+    for key in deltas:
+        if key in top_keys:
+            continue
+        info = procs[key]
+        label = label_for(cfg, info["path"], info["name"], "")
+        by_label[label] = by_label.get(label, 0) + deltas[key]
+
+    # On the very first sample there is nothing to diff against, so every
+    # process's counter reads as a delta equal to its whole lifetime. That is
+    # not a measurement of this window - discard it and start from the baseline.
+    first_sample = last_t is None
+    if first_sample:
+        by_label = {}
+        deltas = {}
+
+    attributed = sum(by_label.values())
+    unattributed = max(0, disk_delta - attributed)
+
+    # Running per-label totals since tracking began.
+    totals = state.setdefault("label_totals", {})
+    for label, value in by_label.items():
+        totals[label] = totals.get(label, 0) + value
+    if not first_sample:
+        totals["(unattributed)"] = totals.get("(unattributed)", 0) + unattributed
+
+    # SQLite churn.
+    sqlite_now = {}
+    sqlite_rates = {}
+    prev_sqlite = state.get("sqlite", {})
+    for db_path in discover_sqlite(cfg):
+        probe = sqlite_probe(db_path)
+        if probe is None:
+            continue
+        sqlite_now[db_path] = probe
+        prev = prev_sqlite.get(db_path)
+        if prev and elapsed > 0:
+            for table, seq in probe["seq"].items():
+                prev_seq = prev.get("seq", {}).get(table)
+                if prev_seq is None or seq < prev_seq:
+                    continue
+                rows_per_min = (seq - prev_seq) / (elapsed / 60.0)
+                page_growth = probe["pages"] - prev.get("pages", 0)
+                sqlite_rates["%s:%s" % (db_path, table)] = {
+                    "rows_per_min": rows_per_min,
+                    "rows_added": seq - prev_seq,
+                    "page_growth": page_growth,
+                }
+
+    state["boot_time"] = current_boot
+    state["disk_written"] = disk["written"]
+    state["last_sample_t"] = now
+    state["procs"] = {k: v["written"] for k, v in procs.items()}
+    state["sqlite"] = sqlite_now
+    state["device"] = disk["device"]
+
+    record = {
+        "t": now,
+        "elapsed": elapsed,
+        "disk_delta": disk_delta,
+        "attributed": attributed,
+        "unattributed": unattributed,
+        "labels": by_label,
+    }
+    # Windows shorter than this are noise - dividing a handful of KiB by a
+    # fraction of a second produces meaningless rates.
+    if elapsed >= 10:
+        append_sample(cfg, record)
+
+    # ---- alerts -----------------------------------------------------------
+    fired = []
+    samples = read_samples()
+
+    min_history = cfg["alert_min_history_minutes"] * 60
+
+    if elapsed >= 10:
+        window_gb_hr = (disk_delta / GB) / (elapsed / 3600.0)
+        _b, hour_elapsed, hour_rate = trailing_rate(samples, 3600)
+        # Both the instant window and the trailing hour must be hot, and there
+        # must be enough history for "sustained" to mean anything at all.
+        if (hour_elapsed >= min_history
+                and window_gb_hr > cfg["alert_disk_gb_per_hour"]
+                and hour_rate > cfg["alert_disk_gb_per_hour"]):
+            if should_fire(state, "disk_rate", cfg["cooldown_minutes"]):
+                worst = sorted(by_label.items(), key=lambda kv: kv[1], reverse=True)[:3]
+                blame = ", ".join("%s %.1fGB" % (n, v / GB) for n, v in worst)
+                if unattributed > attributed:
+                    blame += ", unattributed %.1fGB" % (unattributed / GB)
+                fired.append(("High SSD write rate",
+                              "%.1f GB/hr sustained (1h avg %.1f). Top: %s"
+                              % (window_gb_hr, hour_rate, blame)))
+
+        for label, value in by_label.items():
+            gb_hr = (value / GB) / (elapsed / 3600.0)
+            # The absolute floor keeps a short window from turning a trivial
+            # burst into a scary-looking extrapolated rate.
+            if (gb_hr > cfg["alert_proc_gb_per_hour"]
+                    and value / GB >= cfg["alert_proc_min_gb"]):
+                if should_fire(state, "proc:" + label, cfg["cooldown_minutes"]):
+                    fired.append(("Process writing heavily",
+                                  "%s wrote %.2f GB in %s (%.1f GB/hr)"
+                                  % (label, value / GB, human_duration(elapsed), gb_hr)))
+
+        _b24, e24, day_rate = trailing_rate(samples, 86400)
+        if e24 > 3600:
+            projected = day_rate * 24 * 365 / 1000.0
+            if projected > cfg["alert_projected_tb_per_year"]:
+                if should_fire(state, "projection", cfg["cooldown_minutes"] * 4):
+                    fired.append(("SSD endurance projection",
+                                  "Current 24h rate projects %.0f TB/year vs %d TB budget"
+                                  % (projected, cfg["tbw_budget_tb"])))
+
+    for key, info in sqlite_rates.items():
+        if info["rows_per_min"] > cfg["sqlite_churn_rows_per_min"]:
+            flat = info["page_growth"] <= 0
+            if should_fire(state, "sqlite:" + key, cfg["cooldown_minutes"]):
+                fired.append((
+                    "Runaway SQLite logging",
+                    "%s: %.0f rows/min%s - see openai/codex#28224"
+                    % (key, info["rows_per_min"],
+                       ", file not growing (insert-and-prune churn)" if flat else "")))
+
+    save_json(STATE_PATH, state)
+
+    for title, message in fired:
+        notify(cfg, title, message)
+
+    if verbose:
+        if elapsed <= 0:
+            print("ssdwatch: baseline recorded, no previous sample to diff against")
+        else:
+            print("window %s | disk %s (%.1f GB/hr)"
+                  % (human_duration(elapsed), human_bytes(disk_delta),
+                     (disk_delta / GB) / (elapsed / 3600.0)))
+            for label, value in sorted(by_label.items(), key=lambda kv: -kv[1])[:8]:
+                print("  %-22s %s" % (label, human_bytes(value)))
+            if unattributed:
+                print("  %-22s %s" % ("(unattributed)", human_bytes(unattributed)))
+        for title, message in fired:
+            print("ALERT: %s - %s" % (title, message))
+    return 0
+
+
+# ----------------------------------------------------------------- reports
+
+def do_status(cfg, as_json=False):
+    state = load_json(STATE_PATH, {})
+    disk = disk_counters()
+    samples = read_samples()
+
+    boot = boot_time()
+    since_boot = time.time() - boot if boot else 0
+    lifetime = state.get("lifetime_written", 0)
+    tracking_since = state.get("tracking_since")
+
+    rates = {}
+    for name, window in (("1h", 3600), ("24h", 86400), ("7d", 604800)):
+        total, elapsed, gb_hr = trailing_rate(samples, window)
+        rates[name] = {"bytes": total, "elapsed": elapsed, "gb_per_hour": gb_hr}
+
+    day_rate = rates["24h"]["gb_per_hour"]
+    projected_tb_yr = day_rate * 24 * 365 / 1000.0
+    budget = cfg["tbw_budget_tb"]
+    years_left = (budget / projected_tb_yr) if projected_tb_yr > 0 else None
+
+    if as_json:
+        print(json.dumps({
+            "device": (disk or {}).get("device"),
+            "written_since_boot": (disk or {}).get("written"),
+            "seconds_since_boot": since_boot,
+            "lifetime_tracked": lifetime,
+            "tracking_since": tracking_since,
+            "rates": rates,
+            "projected_tb_per_year": projected_tb_yr,
+            "tbw_budget_tb": budget,
+            "estimated_years_of_endurance": years_left,
+            "label_totals": state.get("label_totals", {}),
+        }, indent=2))
+        return 0
+
+    print("SSD write monitor - %s" % ((disk or {}).get("device", "unknown device")))
+    print("=" * 68)
+    if disk:
+        boot_gb_hr = (disk["written"] / GB) / (since_boot / 3600.0) if since_boot else 0
+        print("Since boot (%s): %s written  (%.1f GB/hr average)"
+              % (human_duration(since_boot), human_bytes(disk["written"]), boot_gb_hr))
+    if lifetime and tracking_since:
+        print("Tracked by ssdwatch (%s): %s"
+              % (human_duration(time.time() - tracking_since), human_bytes(lifetime)))
+
+    print()
+    print("Trailing write rates")
+    print("-" * 68)
+    any_data = False
+    for name in ("1h", "24h", "7d"):
+        r = rates[name]
+        if r["elapsed"] <= 0:
+            print("  %-4s no samples yet" % name)
+            continue
+        any_data = True
+        print("  %-4s %10s over %-9s  %6.1f GB/hr"
+              % (name, human_bytes(r["bytes"]), human_duration(r["elapsed"]),
+                 r["gb_per_hour"]))
+
+    if any_data and day_rate > 0:
+        print()
+        print("Projection: %.1f TB/year at the current 24h rate "
+              "(budget %d TB -> ~%.1f years)"
+              % (projected_tb_yr, budget, years_left))
+        if projected_tb_yr > budget / 5.0:
+            print("  ** that is more than 20%% of the drive's write budget per year **")
+
+    totals = state.get("label_totals", {})
+    if totals:
+        print()
+        print("Writes by process since tracking began")
+        print("-" * 68)
+        grand = sum(totals.values()) or 1
+        for label, value in sorted(totals.items(), key=lambda kv: -kv[1])[:15]:
+            print("  %-24s %12s  %5.1f%%"
+                  % (label, human_bytes(value), 100.0 * value / grand))
+
+    print()
+    print("Watched SQLite databases")
+    print("-" * 68)
+    prev = state.get("sqlite", {})
+    for db_path in discover_sqlite(cfg):
+        probe = sqlite_probe(db_path)
+        if probe is None:
+            print("  %-34s (absent)" % db_path)
+            continue
+        seqs = ", ".join("%s=%s" % (t, "{:,}".format(s))
+                         for t, s in sorted(probe["seq"].items())) or "no autoincrement"
+        print("  %-34s %9s  %s" % (db_path, human_bytes(probe["size"]), seqs))
+    print()
+    print("A lifetime insert count in the millions or billions against a small "
+          "retained\nrow count is the openai/codex#28224 signature. "
+          "Run `ssdwatch churn` to check.")
+    return 0
+
+
+def parse_etime(text):
+    """Parse BSD ps elapsed time: [[dd-]hh:]mm:ss -> seconds.
+
+    macOS ps has no `etimes` (that is a procps extension), only this format.
+    """
+    days = 0
+    if "-" in text:
+        day_part, text = text.split("-", 1)
+        days = int(day_part)
+    parts = [int(p) for p in text.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    hours, minutes, seconds = parts[-3:]
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def process_ages(pids):
+    """pid -> seconds since start."""
+    if not pids:
+        return {}
+    try:
+        res = subprocess.run(["ps", "-p", ",".join(str(p) for p in pids),
+                              "-o", "pid=,etime="],
+                             capture_output=True, text=True, timeout=10)
+    except Exception:
+        return {}
+    out = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        try:
+            out[int(parts[0])] = parse_etime(parts[1])
+        except ValueError:
+            continue
+    return out
+
+
+def do_top(cfg, limit):
+    """Retrospective view: how much has each running process written, ever.
+
+    Needs no prior sampling. The kernel has been counting since each process
+    started, so a long-lived agent that has been misbehaving for hours shows
+    up the moment you ask - you did not have to be watching.
+    """
+    lp = LibProc()
+    procs = snapshot_processes(lp)
+    ranked = sorted(procs.values(), key=lambda p: -p["written"])[:limit]
+    pids = [p["pid"] for p in ranked]
+    cmds = cmdlines(pids)
+    ages = process_ages(pids)
+
+    print("Bytes written by each running process since it started")
+    print("(cumulative, no sampling required - root-owned processes not readable)")
+    print("-" * 78)
+    print("  %-7s %-22s %12s %10s %10s" % ("PID", "PROCESS", "WRITTEN", "UPTIME", "GB/hr"))
+    for info in ranked:
+        label = label_for(cfg, info["path"], info["name"], cmds.get(info["pid"], ""))
+        age = ages.get(info["pid"], 0)
+        rate = (info["written"] / GB) / (age / 3600.0) if age > 60 else 0
+        print("  %-7d %-22s %12s %10s %10s"
+              % (info["pid"], label[:22], human_bytes(info["written"]),
+                 human_duration(age) if age else "?",
+                 "%.2f" % rate if rate else "-"))
+    print()
+    print("A GB/hr column that stays high for an agent you are not actively")
+    print("using is the signal worth acting on.")
+
+    # Reconcile against the block-layer counter, because the difference is
+    # large and confusing if you don't know why it exists.
+    disk = disk_counters()
+    if disk:
+        readable = sum(p["written"] for p in procs.values())
+        gap = disk["written"] - readable
+        print()
+        print("Reconciliation against the whole-disk counter")
+        print("-" * 78)
+        print("  %-46s %12s" % ("Sum of readable processes", human_bytes(readable)))
+        print("  %-46s %12s" % ("Whole disk since boot", human_bytes(disk["written"])))
+        print("  %-46s %12s  (%.0f%%)"
+              % ("Unaccounted for", human_bytes(gap),
+                 100.0 * gap / disk["written"] if disk["written"] else 0))
+        print()
+        print("  That gap is normal and has three causes:")
+        print("   1. Root-owned daemons (logd, mds, apfsd, backupd...) - %d running,"
+              % count_root_processes())
+        print("      unreadable unless you run this as root.")
+        print("   2. Processes that already exited; their counters died with them.")
+        print("   3. APFS metadata and copy-on-write amplification. The disk counter")
+        print("      measures the block layer, so one logical write can cost several")
+        print("      block writes. No per-process counter will ever capture this.")
+        if os.geteuid() != 0:
+            print()
+            print("  For full attribution including root daemons:  sudo %s top"
+                  % os.path.basename(__file__))
+    return 0
+
+
+def count_root_processes():
+    try:
+        res = subprocess.run(["ps", "-axo", "user="], capture_output=True,
+                             text=True, timeout=10)
+        return sum(1 for line in res.stdout.splitlines() if line.strip() == "root")
+    except Exception:
+        return 0
+
+
+DIAG_DIR = "/Library/Logs/DiagnosticReports"
+
+
+def parse_diag_report(path):
+    """Parse a macOS 'disk writes' daily profile.
+
+    macOS samples disk writes continuously and writes a daily report here.
+    Each sample represents a fixed number of bytes (given in the header as
+    'MB/step'), and the report attributes samples per process - including
+    processes that have long since exited. This is strictly better than
+    anything ssdwatch can measure itself, and it needs no setup at all.
+    """
+    mb_per_step = None
+    steps = None
+    start = None
+    rows = []
+    name = None
+    try:
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                if steps is None and line.startswith("Steps:"):
+                    m = re.search(r"Steps:\s*(\d+).*?([\d.]+)\s*MB/step", line)
+                    if m:
+                        steps = int(m.group(1))
+                        mb_per_step = float(m.group(2))
+                elif start is None and line.startswith("Date/Time:"):
+                    start = line.split(":", 1)[1].strip()
+                elif line.startswith("Powerstats for:"):
+                    name = line.split(":", 1)[1].strip()
+                elif name and line.startswith("Num samples:"):
+                    m = re.search(r"(\d+)", line)
+                    if m:
+                        rows.append((int(m.group(1)), name))
+                    name = None
+    except (IOError, OSError):
+        return None
+    if not mb_per_step:
+        return None
+    rows.sort(reverse=True)
+    return {"path": path, "date": start, "steps": steps or 0,
+            "mb_per_step": mb_per_step, "processes": rows,
+            "bytes": (steps or 0) * mb_per_step * 1e6}
+
+
+def do_reports(cfg, limit):
+    """Per-process daily write history, straight from macOS's own profiler."""
+    try:
+        names = [os.path.join(DIAG_DIR, n) for n in os.listdir(DIAG_DIR)
+                 if n.startswith("disk writes")]
+    except OSError as exc:
+        print("Cannot read %s: %s" % (DIAG_DIR, exc), file=sys.stderr)
+        print("These reports are root:_analyticsusers; try sudo.", file=sys.stderr)
+        return 1
+    if not names:
+        print("No 'disk writes' reports in %s yet." % DIAG_DIR)
+        print("macOS writes one per day; they appear after a full day of uptime.")
+        return 0
+
+    reports = [r for r in (parse_diag_report(p) for p in sorted(names)) if r]
+    print("macOS daily disk-write profiles (%s)" % DIAG_DIR)
+    print("Each sample = %.2f MB. Includes processes that have since exited."
+          % (reports[0]["mb_per_step"] if reports else 0))
+    print("=" * 74)
+    print("%-26s %12s %10s" % ("PERIOD ENDING", "WRITTEN", "PER HOUR"))
+    print("-" * 74)
+    for r in reports:
+        gb = r["bytes"] / GB
+        print("%-26s %9.1f GB %8.2f GB" % (r["date"] or "?", gb, gb / 24.0))
+    if reports:
+        avg = sum(r["bytes"] for r in reports) / len(reports) / GB
+        print("-" * 74)
+        print("%-26s %9.1f GB  -> %.1f TB/year" % ("average day", avg, avg * 365 / 1000.0))
+
+    totals = {}
+    for r in reports:
+        for samples, name in r["processes"]:
+            totals[name] = totals.get(name, 0) + samples * r["mb_per_step"] * 1e6
+    grand = sum(totals.values()) or 1
+    print()
+    print("Top writers across all %d reports" % len(reports))
+    print("-" * 74)
+    print("  %-40s %12s %8s" % ("PROCESS", "WRITTEN", "SHARE"))
+    for name, value in sorted(totals.items(), key=lambda kv: -kv[1])[:limit]:
+        print("  %-40s %9.2f GB %7.1f%%"
+              % (name[:40], value / GB, 100.0 * value / grand))
+    return 0
+
+
+def do_watch(cfg, interval, count):
+    """Foreground live view of who is writing right now."""
+    lp = LibProc()
+    prev = snapshot_processes(lp)
+    prev_disk = disk_counters()
+    prev_t = time.time()
+    iteration = 0
+    try:
+        while count == 0 or iteration < count:
+            time.sleep(interval)
+            iteration += 1
+            now = time.time()
+            elapsed = now - prev_t
+            cur = snapshot_processes(lp)
+            cur_disk = disk_counters()
+
+            deltas = {}
+            for key, info in cur.items():
+                delta = info["written"] - prev.get(key, {}).get("written", 0)
+                if delta > 0:
+                    deltas[key] = delta
+            top = sorted(deltas, key=lambda k: deltas[k], reverse=True)[:12]
+            cmds = cmdlines([cur[k]["pid"] for k in top])
+
+            disk_delta = 0
+            if cur_disk and prev_disk:
+                disk_delta = max(0, cur_disk["written"] - prev_disk["written"])
+
+            print("\n[%s] %ss window - disk %s (%.1f GB/hr)"
+                  % (time.strftime("%H:%M:%S"), int(elapsed),
+                     human_bytes(disk_delta),
+                     (disk_delta / GB) / (elapsed / 3600.0) if elapsed else 0))
+            print("  %-10s %-22s %12s %10s" % ("PID", "PROCESS", "WROTE", "GB/hr"))
+            for key in top:
+                info = cur[key]
+                label = label_for(cfg, info["path"], info["name"],
+                                  cmds.get(info["pid"], ""))
+                value = deltas[key]
+                print("  %-10d %-22s %12s %10.2f"
+                      % (info["pid"], label[:22], human_bytes(value),
+                         (value / GB) / (elapsed / 3600.0) if elapsed else 0))
+            attributed = sum(deltas.values())
+            if disk_delta > attributed:
+                print("  %-10s %-22s %12s   (root-owned procs are not readable)"
+                      % ("-", "(unattributed)", human_bytes(disk_delta - attributed)))
+
+            prev, prev_disk, prev_t = cur, cur_disk, now
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
+def do_churn(cfg, seconds):
+    """Reproduce the openai/codex#28224 diagnostic against every watched DB."""
+    watched = discover_sqlite(cfg)
+    print("Sampling %d SQLite databases for %ds ..." % (len(watched), seconds))
+    before = {p: sqlite_probe(p) for p in watched}
+    time.sleep(seconds)
+    after = {p: sqlite_probe(p) for p in watched}
+
+    print()
+    print("%-34s %-14s %12s %10s %10s"
+          % ("DATABASE:TABLE", "LIFETIME ROWS", "INSERTED", "ROWS/MIN", "PAGES"))
+    print("-" * 84)
+    flagged = []
+    for path in watched:
+        b, a = before.get(path), after.get(path)
+        if a is None:
+            continue
+        if not a["seq"]:
+            print("%-34s %-14s" % (path, "no autoincrement"))
+            continue
+        for table, seq in sorted(a["seq"].items()):
+            prev_seq = (b or {}).get("seq", {}).get(table, seq)
+            added = seq - prev_seq
+            rows_min = added / (seconds / 60.0)
+            page_growth = a["pages"] - (b or {}).get("pages", a["pages"])
+            print("%-34s %-14s %12s %10.0f %10d"
+                  % (("%s:%s" % (os.path.basename(path), table))[:34],
+                     "{:,}".format(seq), "{:,}".format(added), rows_min, page_growth))
+            if rows_min > cfg["sqlite_churn_rows_per_min"]:
+                flagged.append("%s:%s inserting %.0f rows/min"
+                               % (os.path.basename(path), table, rows_min))
+
+            retained = sqlite_row_count(path, table)
+            if retained is not None and seq > 0:
+                ratio = seq / float(max(retained, 1))
+                note = "  retained %s rows, lifetime/retained ratio %.0fx" % (
+                    "{:,}".format(retained), ratio)
+                if ratio > 100 and seq > 1000000:
+                    note += "   <-- write amplification, matches codex#28224"
+                    flagged.append("%s:%s lifetime inserts %s vs %s retained (%.0fx)"
+                                   % (os.path.basename(path), table,
+                                      "{:,}".format(seq), "{:,}".format(retained), ratio))
+                print(" " * 34 + note)
+
+    print()
+    if flagged:
+        print("FLAGGED:")
+        for item in flagged:
+            print("  - %s" % item)
+        print("For codex specifically, see the mitigations in README.md.")
+    else:
+        print("No runaway insert activity detected.")
+        print("Note: log writes happen during active sessions - re-run this while")
+        print("an agent is actually working for a meaningful sample.")
+    return 0
+
+
+SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", "Code Cache"}
+
+
+def scan_tree(root, limit=60000):
+    """path -> (allocated_bytes, mtime_ns). Stat-only walk, run twice to diff.
+
+    Uses st_blocks (allocated) rather than st_size (logical). Sparse files make
+    the difference enormous - Docker.raw reports 59.6 GiB logical against 22.8
+    GiB actually on disk, and charging the logical size to a write would
+    overstate it by 37 GiB.
+    """
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            out[path] = (st.st_blocks * 512, st.st_mtime_ns)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def do_files(cfg, seconds):
+    """Format-agnostic churn detection: what changed on disk, and by how much.
+
+    Works for SQLite, LevelDB, JSONL and plain logs alike, because it only
+    looks at allocated size and mtime.
+
+    GROWTH and NEW are measured: allocation actually increased by that much.
+    TOUCHED is only an UPPER BOUND - an mtime change proves the file was
+    written, but not how much of it. A single byte rewritten in a 20 GiB VM
+    image looks identical to a full rewrite. The whole-disk counter is printed
+    alongside as ground truth; when TOUCHED exceeds it, that is the upper bound
+    being loose, not a real measurement.
+    """
+    roots = [os.path.expanduser(p) for p in cfg["watch_dirs"]]
+    roots = [r for r in roots if os.path.isdir(r)]
+
+    print("Scanning %d directories ..." % len(roots))
+    t0 = time.time()
+    disk_before = disk_counters()
+    before = {r: scan_tree(r) for r in roots}
+    scan_cost = time.time() - t0
+    total_files = sum(len(v) for v in before.values())
+    print("%d files, %.1fs per scan. Sampling for %ds ..."
+          % (total_files, scan_cost, seconds))
+    time.sleep(seconds)
+    after = {r: scan_tree(r) for r in roots}
+    disk_after = disk_counters()
+
+    print()
+    print("%-40s %10s %10s %8s %8s"
+          % ("DIRECTORY", "GROWTH", "TOUCHED<=", "NEW", "DELETED"))
+    print("-" * 80)
+
+    all_events = []
+    grand = 0
+    measured = 0
+    touched_total = 0
+    for root, cfg_path in zip(roots, [p for p in cfg["watch_dirs"]
+                                      if os.path.isdir(os.path.expanduser(p))]):
+        b, a = before[root], after[root]
+        growth = rewritten = new_bytes = 0
+        n_new = n_del = 0
+        for path, (size, mtime) in a.items():
+            prev = b.get(path)
+            if prev is None:
+                new_bytes += size
+                n_new += 1
+                all_events.append((size, "new", path))
+                continue
+            prev_size, prev_mtime = prev
+            if size > prev_size:
+                delta = size - prev_size
+                growth += delta
+                all_events.append((delta, "grew", path))
+            elif mtime != prev_mtime:
+                # Same size or smaller but touched: rewritten in place.
+                rewritten += size
+                all_events.append((size, "rewritten", path))
+        for path in b:
+            if path not in a:
+                n_del += 1
+        subtotal = growth + rewritten + new_bytes
+        grand += subtotal
+        measured += growth + new_bytes
+        touched_total += rewritten
+        print("%-40s %10s %10s %8s %8d"
+              % (cfg_path[:40], human_bytes(growth), human_bytes(rewritten),
+                 human_bytes(new_bytes), n_del))
+
+    print("-" * 80)
+    rate = (measured / GB) / (seconds / 3600.0) if seconds else 0
+    print("Measured (growth + new): %s in %ds  (~%.2f GB/hr if sustained)"
+          % (human_bytes(measured), seconds, rate))
+    print("Touched in place:        %s  <- UPPER BOUND, not a measurement"
+          % human_bytes(touched_total))
+    if disk_before and disk_after:
+        actual = disk_after["written"] - disk_before["written"]
+        print("Whole disk this window:  %s  <- ground truth, all processes"
+              % human_bytes(actual))
+        if touched_total > actual:
+            print()
+            print("  NOTE: 'touched' exceeds the real disk total, so it is loose here.")
+            print("  An mtime change proves a file was written, not how much of it -")
+            print("  a few bytes changed in a large sparse image (Docker.raw, VM disks)")
+            print("  counts its whole allocation. Trust the 'measured' and 'whole disk'")
+            print("  rows; read 'touched' as 'these files saw some write activity'.")
+
+    all_events.sort(reverse=True)
+    if all_events:
+        print()
+        print("Busiest files")
+        print("-" * 80)
+        for size, kind, path in all_events[:15]:
+            print("  %-10s %10s  %s" % (kind, human_bytes(size),
+                                        path.replace(HOME, "~")[:58]))
+    else:
+        print()
+        print("Nothing changed. Re-run while an agent is actively working.")
+    return 0
+
+
+def do_paths(cfg, discover=False):
+    print("%-46s %10s" % ("PATH", "SIZE"))
+    print("-" * 60)
+    for path in cfg["watch_dirs"]:
+        expanded = os.path.expanduser(path)
+        if not os.path.exists(expanded):
+            continue
+        res = subprocess.run(["du", "-sk", expanded], capture_output=True, text=True)
+        try:
+            kb = int(res.stdout.split()[0])
+        except (ValueError, IndexError):
+            continue
+        print("%-46s %10s" % (path, human_bytes(kb * 1024)))
+
+    print()
+    print("SQLite / journal files under those directories:")
+    print("-" * 60)
+    for path in cfg["watch_dirs"]:
+        expanded = os.path.expanduser(path)
+        if not os.path.exists(expanded):
+            continue
+        res = subprocess.run(
+            ["find", expanded, "-maxdepth", "3", "-type", "f",
+             "(", "-name", "*.sqlite", "-o", "-name", "*.db",
+             "-o", "-name", "*.sqlite3", ")"],
+            capture_output=True, text=True)
+        for found in res.stdout.splitlines():
+            try:
+                size = os.path.getsize(found)
+            except OSError:
+                continue
+            display = found.replace(HOME, "~")
+            print("%-46s %10s" % (display[:46], human_bytes(size)))
+
+    if discover:
+        watched = set(os.path.expanduser(p) for p in cfg["watch_dirs"])
+        candidates = [d for d in discover_dirs() if d not in watched]
+        print()
+        print("Recently-active directories not currently watched")
+        print("(add any of these to \"watch_dirs\" in ~/.ssdwatch/config.json)")
+        print("-" * 60)
+        for path in candidates:
+            print("  %s" % path.replace(HOME, "~"))
+        if not candidates:
+            print("  (none)")
+    return 0
+
+
+# ------------------------------------------------------------ launchd glue
+
+def do_install(interval_minutes):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
+
+    # A launchd agent gets no TCC access to ~/Documents, ~/Desktop or
+    # ~/Downloads, so it cannot even open a script living there. Install a copy
+    # into the (unprotected) state directory and point launchd at that.
+    source = os.path.abspath(__file__)
+    script_path = os.path.join(STATE_DIR, "ssdwatch")
+    if os.path.realpath(source) != os.path.realpath(script_path):
+        shutil.copyfile(source, script_path)
+        os.chmod(script_path, 0o755)
+
+    interpreter = "/usr/bin/python3"
+    probe = subprocess.run([interpreter, script_path, "--help"],
+                           capture_output=True, text=True)
+    if probe.returncode != 0:
+        print("Installed copy is not runnable by %s:\n%s"
+              % (interpreter, probe.stderr.strip()), file=sys.stderr)
+        return 1
+
+    plist = {
+        "Label": PLIST_LABEL,
+        "ProgramArguments": [interpreter, script_path, "sample"],
+        "StartInterval": int(interval_minutes * 60),
+        "RunAtLoad": True,
+        "StandardOutPath": os.path.join(STATE_DIR, "launchd.out.log"),
+        "StandardErrorPath": os.path.join(STATE_DIR, "launchd.err.log"),
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+    }
+    with open(PLIST_PATH, "wb") as fh:
+        plistlib.dump(plist, fh)
+
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (uid, PLIST_LABEL)],
+                   capture_output=True)
+    res = subprocess.run(["launchctl", "bootstrap", "gui/%d" % uid, PLIST_PATH],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        print("launchctl bootstrap failed: %s" % (res.stderr.strip() or res.stdout.strip()),
+              file=sys.stderr)
+        return 1
+    print("Installed %s (every %g minutes)" % (PLIST_PATH, interval_minutes))
+    print("Agent runs %s" % script_path)
+    print("First sample is a baseline; rates appear after the second run.")
+    print("Re-run `install` after editing this script to refresh that copy.")
+    return 0
+
+
+def do_uninstall():
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (uid, PLIST_LABEL)],
+                   capture_output=True)
+    if os.path.exists(PLIST_PATH):
+        os.remove(PLIST_PATH)
+    print("Uninstalled. State kept in %s (delete it manually if you want)." % STATE_DIR)
+    return 0
+
+
+# ------------------------------------------------------------------- main
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ssdwatch",
+        description="Watch macOS SSD write volume and blame the process responsible.")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("status", help="summary report (default)").add_argument(
+        "--json", action="store_true", help="machine-readable output")
+    s = sub.add_parser("sample", help="record one sample and evaluate alerts")
+    s.add_argument("-v", "--verbose", action="store_true")
+    w = sub.add_parser("watch", help="live view of current disk writers")
+    w.add_argument("-n", "--interval", type=int, default=10, help="seconds per window")
+    w.add_argument("-c", "--count", type=int, default=0, help="windows to show (0=forever)")
+    c = sub.add_parser("churn", help="check watched SQLite DBs for runaway inserts")
+    c.add_argument("-s", "--seconds", type=int, default=15, help="sample duration")
+    rp = sub.add_parser("reports", help="daily write history from macOS's own profiler")
+    rp.add_argument("-n", "--limit", type=int, default=20, help="processes to show")
+    t = sub.add_parser("top", help="lifetime writes per running process (no sampling)")
+    t.add_argument("-n", "--limit", type=int, default=20, help="rows to show")
+    f = sub.add_parser("files", help="format-agnostic: which files are being written")
+    f.add_argument("-s", "--seconds", type=int, default=20, help="sample duration")
+    p = sub.add_parser("paths", help="size up AI tool state directories")
+    p.add_argument("--discover", action="store_true",
+                   help="also list recently-active dirs you could add to config")
+    i = sub.add_parser("install", help="install the launchd agent")
+    i.add_argument("-m", "--minutes", type=float, default=5.0, help="sample interval")
+    sub.add_parser("uninstall", help="remove the launchd agent")
+    sub.add_parser("test-notify", help="fire a test notification")
+    sub.add_parser("config", help="print the effective config file path and values")
+
+    args = parser.parse_args()
+    cfg = load_config()
+
+    command = args.command or "status"
+    if command == "status":
+        return do_status(cfg, getattr(args, "json", False))
+    if command == "sample":
+        return do_sample(cfg, args.verbose)
+    if command == "watch":
+        return do_watch(cfg, args.interval, args.count)
+    if command == "churn":
+        return do_churn(cfg, args.seconds)
+    if command == "reports":
+        return do_reports(cfg, args.limit)
+    if command == "top":
+        return do_top(cfg, args.limit)
+    if command == "files":
+        return do_files(cfg, args.seconds)
+    if command == "paths":
+        return do_paths(cfg, args.discover)
+    if command == "install":
+        return do_install(args.minutes)
+    if command == "uninstall":
+        return do_uninstall()
+    if command == "test-notify":
+        notify(cfg, "ssdwatch", "Test notification - alerts are working.")
+        print("Sent. Also appended to %s" % ALERTS_PATH)
+        return 0
+    if command == "config":
+        if not os.path.exists(CONFIG_PATH):
+            save_json(CONFIG_PATH, DEFAULT_CONFIG)
+            print("Wrote defaults to %s" % CONFIG_PATH)
+        else:
+            print("Config: %s" % CONFIG_PATH)
+        print(json.dumps(cfg, indent=2, sort_keys=True))
+        return 0
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
